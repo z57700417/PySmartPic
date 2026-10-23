@@ -1,37 +1,37 @@
 # 汽车轮毂字母识别系统 - 默认配置文件
 
-# 预处理配置 - 优化增强版本
+# 预处理配置 - 保守稳健,避免破坏原图文字
 preprocessing:
   enable: true
   # 预处理后未识别到文字时,回退到原图重试
   fallback_to_original: true
-  # 亮度对比度调整 - 增强版
+  # 亮度对比度调整 - 轻微增强,避免过曝/失真
   brightness_contrast:
     enable: true
-    clip_limit: 4.0  # 从3.0增加到4.0,更强对比度
-    tile_size: [4, 4]
-  # 去噪处理 - 优化参数
+    clip_limit: 2.0
+    tile_size: [8, 8]
+  # 去噪处理 - 轻量双边滤波,保留边缘
   denoise:
     enable: true
     method: "bilateral"  # gaussian, median, bilateral
-    kernel_size: 9  # 从5增加到9,更强去噪
-    sigma: 2.0  # 从1.5增加到2.0
-  # 边缘增强 - 启用更大核
+    kernel_size: 5
+    sigma: 1.0
+  # 边缘增强 - 默认关闭,二值化/形态学会破坏 OCR 特征
   edge_enhancement:
-    enable: true
-    method: "laplacian"  # sobel, laplacian
-    kernel_size: 5  # 从3增加到5,更强边缘增强
-  # 二值化 - 启用自适应阈值
+    enable: false
+    method: "laplacian"
+    kernel_size: 3
+  # 二值化 - 默认关闭,仅在极端低对比度场景手动开启
   binarization:
-    enable: true  # 从false改为true
-    method: "adaptive"  # adaptive, otsu
-    block_size: 15  # 从11增加到15
-    c_value: 3  # 从2增加到3
-  # 形态学处理 - 更精细处理
+    enable: false
+    method: "adaptive"
+    block_size: 11
+    c_value: 2
+  # 形态学处理 - 默认关闭
   morphology:
-    enable: true
-    operation: "close"  # dilate, erode, open, close
-    kernel_size: [2, 2]  # 从[3,3]减小到[2,2],更精细
+    enable: false
+    operation: "close"
+    kernel_size: [2, 2]
 
 # 文字检测配置 - 优化版
 detection:
@@ -90,14 +90,14 @@ postprocessing:
   # 字符类型过滤 - 暂时放宽限制
   enable_char_filter: false  # 从true改为false,临时禁用字符过滤
   allowed_chars: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-×/. "  # 扩展允许字符
-  # 区域过滤 - 优化参数
-  enable_region_filter: true  # 从false改为true,启用区域过滤
-  min_area_ratio: 0.0005      # 从0.0003增加到0.0005,过滤更小噪点
-  max_area_ratio: 0.02        # 从0.012增加到0.02,宽松过滤大标签
-  min_aspect_ratio: 0.2        # 从0.3降低到0.2,允许更窄的文字
-  max_aspect_ratio: 10         # 从8增加到10,允许更宽的文字
+  # 区域过滤 - 仅过滤明显非轮毂文字(标签/贴纸/噪点)
+  enable_region_filter: true
+  min_area_ratio: 0.0005      # 过滤极小噪点
+  max_area_ratio: 0.05        # 过滤占据图像5%以上的大标签/贴纸
+  min_aspect_ratio: 0.15      # 允许窄长文字
+  max_aspect_ratio: 12         # 允许较宽文字
   center_region_only: false    # 是否只保留中心区域
-  center_region_ratio: 0.8     # 从0.7增加到0.8,更关注中心区域
+  center_region_ratio: 0.8
   # 相似字符纠正 - 扩展纠正规则
   enable_correction: true
   correction_rules:

@@ -269,39 +269,46 @@ class PostProcessor:
                 
                 # 4. 特殊过滤:检测标签特征
                 is_likely_label = False
-                
-                # 4.1 如果文本全是数字且长度>6,且宽高比接近矩形(0.8-3之间)
-                if text.isdigit() and len(text) >= 7:
-                    if 0.8 <= aspect_ratio <= 3.0:
-                        is_likely_label = True
-                        filter_reasons.append(f"疑似标签:长数字+矩形({aspect_ratio:.2f})")
-                
-                # 4.2 如果区域面积相对较大且形状规整(可能是贴纸/标签)
-                if area_ratio > 0.015 and 0.8 <= aspect_ratio <= 4.0:
+
+                # 4.1 长串纯数字+矩形宽高比 → 常见贴纸/标签编号
+                if text.isdigit() and len(text) >= 7 and 0.8 <= aspect_ratio <= 3.0:
                     is_likely_label = True
-                    filter_reasons.append(f"疑似标签:大面积({area_ratio:.4f})+规整形状")
-                
-                # 4.3 如果位于图像边缘(距离边界很近)
+                    filter_reasons.append(f"疑似标签:长数字+矩形({aspect_ratio:.2f})")
+
+                # 4.2 超过配置最大面积比例的规整区域 → 大标签/贴纸
+                # 不再使用硬编码 0.015,避免误杀正常轮毂文字
+                if area_ratio > self.region_filter_config["max_area_ratio"] and 0.8 <= aspect_ratio <= 4.0:
+                    is_likely_label = True
+                    filter_reasons.append(f"疑似标签:超大面积({area_ratio:.4f})+规整形状")
+
+                # 4.3 靠近图像边缘且面积较大
                 edge_threshold = 0.15  # 距离边缘15%以内
                 near_edge = (
-                    bbox_center_x < image_width * edge_threshold or 
+                    bbox_center_x < image_width * edge_threshold or
                     bbox_center_x > image_width * (1 - edge_threshold) or
-                    bbox_center_y < image_height * edge_threshold or 
+                    bbox_center_y < image_height * edge_threshold or
                     bbox_center_y > image_height * (1 - edge_threshold)
                 )
-                if near_edge and area_ratio > 0.005:
+                near_edge_area_threshold = max(
+                    self.region_filter_config["min_area_ratio"] * 10,
+                    0.005
+                )
+                if near_edge and area_ratio > near_edge_area_threshold:
                     is_likely_label = True
                     filter_reasons.append("疑似标签:靠近边缘")
-                
-                # 4.4 轮毂文字通常特征:较小、嵌入金属表面
-                # 如果面积比例在0.0005-0.008之间,更可能是轮毂雕刻文字
-                is_likely_wheel_text = (0.0005 <= area_ratio <= 0.008)
-                
+
+                # 4.4 判断是否为轮毂文字:含字母数字、长度适中、面积在允许范围内
+                is_likely_wheel_text = (
+                    0.0005 <= area_ratio <= self.region_filter_config["max_area_ratio"] and
+                    len(text) >= 1 and
+                    any(c.isalnum() for c in text)
+                )
+
                 # 如果被判定为标签,且不是轮毂文字,则过滤
                 if is_likely_label and not is_likely_wheel_text:
                     if not filter_reasons:
                         filter_reasons.append("综合判断为标签")
-                
+
                 if filter_reasons:
                     logger.debug(f"区域过滤: {text} - {', '.join(filter_reasons)}")
                 else:
