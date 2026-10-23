@@ -3,18 +3,20 @@
 整合预处理、检测、识别、后处理等功能
 """
 
-import cv2
-import numpy as np
+import threading
 import time
 from pathlib import Path
 from typing import List, Dict, Any, Union, Optional
+
+import numpy as np
 from loguru import logger
 
-from .config import Config
-from .preprocessor import ImagePreprocessor
-from .detector import TextDetector
-from .postprocessor import PostProcessor
 from .cloud_ocr import CloudOCREngine
+from .config import Config
+from .image_io import imread, imwrite
+from .postprocessor import PostProcessor
+from .preprocessor import ImagePreprocessor
+from .tempfiles import new_temp_path
 
 
 class WheelRecognizer:
@@ -41,6 +43,10 @@ class WheelRecognizer:
         self.easy_engine = None
         self.engine_name = None
         self.postprocessor = PostProcessor(self.config["postprocessing"])
+        self._engine_init_lock = threading.RLock()
+        self._engine_run_lock = threading.RLock()
+        self._failed_engines = set()
+        self._warned_unsupported_engine = set()
         
         # 初始化云OCR引擎
         self.cloud_ocr = None
@@ -54,8 +60,12 @@ class WheelRecognizer:
         try:
             cloud_config = self.config.get("recognition.cloud_ocr", {})
             if cloud_config.get("enabled", False):
-                self.cloud_ocr = CloudOCREngine(cloud_config)
-                logger.info(f"云OCR引擎初始化成功: {cloud_config.get('provider', 'aliyun')}")
+                engine = CloudOCREngine(cloud_config)
+                if engine.available:
+                    self.cloud_ocr = engine
+                    logger.info(f"云OCR引擎初始化成功: {cloud_config.get('provider', 'aliyun')}")
+                else:
+                    logger.warning("云OCR已启用但凭据不完整,本次运行将只使用本地引擎")
             else:
                 logger.info("云OCR引擎未启用")
         except Exception as e:
@@ -64,36 +74,82 @@ class WheelRecognizer:
     
     def _init_recognition_engine(self):
         """初始化识别引擎"""
-        engine_type = self.config.get("recognition.engine", "auto")
+        engine_type = self._requested_engine()
+        self._resolve_engine(engine_type)
+        self.engine_name = engine_type
         
-        if engine_type == "auto":
-            # 先尝试初始化PaddleOCR，如果成功则不再尝试EasyOCR
-            self._init_paddleocr()
-            
-            # 如果PaddleOCR初始化失败，再尝试EasyOCR
+    def _requested_engine(self, engine: Optional[str] = None) -> str:
+        """获取本次请求的引擎配置"""
+        name = engine if engine else self.config.get("recognition.engine", "auto")
+        return str(name or "auto").strip().lower()
+        
+    def _resolve_engine(self, requested: str) -> Optional[str]:
+        """
+        按需初始化并返回实际可用的引擎
+        
+        auto: PaddleOCR 优先,初始化失败时回退 EasyOCR
+        其他: 仅使用指定引擎
+        
+        Returns:
+            实际可用的引擎名称,不可用时返回 None
+        """
+        requested = str(requested or "auto").strip().lower()
+        
+        if requested == "auto":
+            with self._engine_init_lock:
+                if self.paddle_engine is None and self.easy_engine is None:
+                    if "paddleocr" not in self._failed_engines:
+                        self._init_paddleocr()
+                    if self.paddle_engine is None and "easyocr" not in self._failed_engines:
+                        self._init_easyocr()
+            if self.paddle_engine is not None:
+                return "paddleocr"
+            if self.easy_engine is not None:
+                return "easyocr"
+            logger.warning("所有OCR引擎均不可用，请检查依赖安装（重启服务后会自动重试）")
+            return None
+        
+        if requested == "paddleocr":
+            if self.paddle_engine is None and "paddleocr" not in self._failed_engines:
+                with self._engine_init_lock:
+                    if self.paddle_engine is None and "paddleocr" not in self._failed_engines:
+                        self._init_paddleocr()
             if self.paddle_engine is None:
-                self._init_easyocr()
-                
-            # 如果两个引擎都初始化失败，给出警告
-            if self.paddle_engine is None and self.easy_engine is None:
-                logger.warning("所有OCR引擎初始化失败，请检查依赖安装")
-                
-            self.engine_name = "auto"
-        elif engine_type == "paddleocr":
-            self._init_paddleocr()
-            if self.paddle_engine is None:
-                logger.warning("PaddleOCR引擎初始化失败，请检查依赖安装")
-            self.engine_name = "paddleocr"
-        elif engine_type == "easyocr":
-            self._init_easyocr()
+                logger.warning("PaddleOCR引擎不可用，请检查依赖安装")
+                return None
+            return "paddleocr"
+        
+        if requested == "easyocr":
+            if self.easy_engine is None and "easyocr" not in self._failed_engines:
+                with self._engine_init_lock:
+                    if self.easy_engine is None and "easyocr" not in self._failed_engines:
+                        self._init_easyocr()
             if self.easy_engine is None:
-                logger.warning("EasyOCR引擎初始化失败，请检查依赖安装")
-            self.engine_name = "easyocr"
-        else:
-            logger.error(f"不支持的识别引擎: {engine_type}")
+                logger.warning("EasyOCR引擎不可用，请检查依赖安装")
+                return None
+            return "easyocr"
+        
+        if requested not in self._warned_unsupported_engine:
+            logger.error(f"不支持的识别引擎: {requested}")
+            self._warned_unsupported_engine.add(requested)
+        return None
             
+    @staticmethod
+    def _preload_torch():
+        """
+        预加载torch
+
+        Windows下PaddlePaddle初始化后会改变DLL搜索路径,导致之后torch加载
+        shm.dll失败(WinError 127)。先导入torch可固定依赖解析顺序。
+        """
+        try:
+            import torch  # noqa: F401
+        except Exception as e:
+            logger.debug(f"torch预加载失败(不影响PaddleOCR): {e}")
+
     def _init_paddleocr(self):
         """初始化PaddleOCR引擎"""
+        self._preload_torch()
         try:
             from paddleocr import PaddleOCR
             
@@ -118,7 +174,8 @@ class WheelRecognizer:
             logger.info(f"PaddleOCR引擎初始化成功 (检测阈值: {det_db_thresh}, 框阈值: {det_db_box_thresh}, 展开比例: {det_db_unclip_ratio})")
         except Exception as e:
             logger.error(f"PaddleOCR引擎初始化失败: {e}")
-            self._init_easyocr()
+            self.paddle_engine = None
+            self._failed_engines.add("paddleocr")
             
     def _init_easyocr(self):
         """初始化EasyOCR引擎"""
@@ -136,6 +193,7 @@ class WheelRecognizer:
                 logger.warning(f"Windows环境下缺少shm.dll文件，EasyOCR可能无法正常工作")
                 logger.warning(f"请考虑重新安装PyTorch或使用PaddleOCR引擎")
                 self.easy_engine = None
+                self._failed_engines.add("easyocr")
                 return
                 
             import easyocr
@@ -150,16 +208,31 @@ class WheelRecognizer:
             logger.error(f"EasyOCR库导入失败: {ie}")
             logger.warning("请安装EasyOCR: pip install easyocr")
             self.easy_engine = None
+            self._failed_engines.add("easyocr")
         except Exception as e:
-            logger.error(f"EasyOCR引擎初始化失败: {e}")
+            message = str(e)
+            if "shm.dll" in message or "WinError 127" in message:
+                logger.error("EasyOCR引擎初始化失败: torch DLL加载异常(shm.dll)")
+                logger.warning("请重新安装PyTorch: pip install --force-reinstall torch torchvision")
+            else:
+                logger.error(f"EasyOCR引擎初始化失败: {e}")
             self.easy_engine = None
+            self._failed_engines.add("easyocr")
             
-    def recognize(self, image_path: Union[str, Path, np.ndarray]) -> Dict[str, Any]:
+    def recognize(self, image_path: Union[str, Path, np.ndarray], *,
+                  engine: Optional[str] = None,
+                  min_confidence: Optional[float] = None,
+                  enable_region_filter: Optional[bool] = None,
+                  center_region_only: Optional[bool] = None) -> Dict[str, Any]:
         """
         识别单张图片
         
         Args:
             image_path: 图片路径或图片数组
+            engine: 本次请求使用的引擎(paddleocr/easyocr/auto),None 表示使用配置
+            min_confidence: 本次请求的最低置信度
+            enable_region_filter: 本次请求是否启用区域过滤
+            center_region_only: 本次请求是否只保留中心区域
             
         Returns:
             识别结果字典
@@ -184,36 +257,57 @@ class WheelRecognizer:
         # 预处理
         preprocessed = self.preprocessor.process(image)
         
-        # OCR识别
-        raw_results = self._recognize_with_engine(preprocessed)
+        # 解析本次请求实际可用的引擎
+        resolved_engine = self._resolve_engine(self._requested_engine(engine))
+        no_engine = resolved_engine is None
         
-        # 智能切换云OCR
-        raw_results = self._apply_cloud_ocr_fallback(raw_results, preprocessed)
+        # OCR识别
+        ocr_input = preprocessed
+        raw_results = []
+        if resolved_engine:
+            raw_results = self._recognize_with_engine(preprocessed, resolved_engine)
+            
+            # 预处理可能破坏文字,无结果时回退到原图重试
+            if (not raw_results and preprocessed is not image and
+                    self.config.get("preprocessing.fallback_to_original", True)):
+                logger.info("预处理图像未识别到文字,回退到原图重试")
+                ocr_input = image
+                raw_results = self._recognize_with_engine(image, resolved_engine)
+        
+        # 智能切换云OCR(本地引擎不可用时强制走云端)
+        raw_results = self._apply_cloud_ocr_fallback(raw_results, ocr_input, force=no_engine)
 
-        # 如果引擎未正确初始化，直接返回失败
-        no_engine = (
-            (self.engine_name == "paddleocr" and self.paddle_engine is None) or
-            (self.engine_name == "easyocr" and self.easy_engine is None) or
-            (self.engine_name == "auto" and self.paddle_engine is None and self.easy_engine is None)
-        )
-        if no_engine:
+        # 本地引擎和云OCR都不可用时返回失败
+        if no_engine and not raw_results:
             processing_time = time.time() - start_time
             return {
                 "success": False,
                 "error": "OCR引擎未初始化或模型不可用",
                 "image_path": image_path_str,
                 "processing_time": processing_time,
-                "engine_used": self.engine_name or "none"
+                "engine_used": "none"
             }
         
         # 后处理
-        final_results = self.postprocessor.process(raw_results)
+        postprocessor = self._build_postprocessor({
+            "min_confidence": min_confidence,
+            "enable_region_filter": enable_region_filter,
+            "center_region_only": center_region_only,
+        })
+        final_results = postprocessor.process(raw_results, image_shape=image.shape)
         
         # 按行分组
         grouped_lines = self._group_by_lines(final_results)
         
         # 计算处理时间
         processing_time = time.time() - start_time
+        
+        if resolved_engine:
+            engine_used = resolved_engine
+        elif any(r.get("source") == "cloud_ocr" for r in raw_results):
+            engine_used = "cloud_ocr"
+        else:
+            engine_used = "none"
         
         # 构建返回结果
         return {
@@ -224,8 +318,15 @@ class WheelRecognizer:
             "results": final_results,  # 保留原始结果
             "lines": grouped_lines,     # 按行分组的结果
             "processing_time": processing_time,
-            "engine_used": self.engine_name or "unknown"
+            "engine_used": engine_used
         }
+    
+    def _build_postprocessor(self, overrides: Dict[str, Any]) -> PostProcessor:
+        """构建后处理器,仅在存在请求级覆盖时新建实例"""
+        effective = {k: v for k, v in overrides.items() if v is not None}
+        if not effective:
+            return self.postprocessor
+        return PostProcessor(self.config["postprocessing"], overrides=effective)
         
     def _load_image(self, image_path: Union[str, Path]) -> Optional[np.ndarray]:
         """
@@ -243,7 +344,7 @@ class WheelRecognizer:
                 logger.error(f"图片文件不存在: {image_path}")
                 return None
                 
-            image = cv2.imread(str(path))
+            image = imread(path)
             if image is None:
                 logger.error(f"图片读取失败: {image_path}")
                 return None
@@ -254,35 +355,30 @@ class WheelRecognizer:
             logger.error(f"加载图片时出错: {e}")
             return None
             
-    def _recognize_with_engine(self, image: np.ndarray) -> List[Dict[str, Any]]:
+    def _recognize_with_engine(self, image: np.ndarray, 
+                               engine: Optional[str] = None) -> List[Dict[str, Any]]:
         """
-        使用OCR引擎识别
+        使用指定OCR引擎识别
         
         Args:
             image: 输入图像
+            engine: 实际可用的引擎名称
             
         Returns:
             识别结果列表
         """
-        if self.engine_name == "paddleocr":
+        engine = engine or self._resolve_engine(self._requested_engine())
+        if engine == "paddleocr":
             if self.paddle_engine is None:
                 logger.error("PaddleOCR引擎未初始化")
                 return []
             return self._recognize_paddleocr(image)
-        elif self.engine_name == "easyocr":
+        if engine == "easyocr":
             if self.easy_engine is None:
                 logger.error("EasyOCR引擎未初始化")
                 return []
             return self._recognize_easyocr(image)
-        elif self.engine_name == "auto":
-            combined = []
-            if self.paddle_engine is not None:
-                combined.extend(self._recognize_paddleocr(image))
-            if self.easy_engine is not None:
-                combined.extend(self._recognize_easyocr(image))
-            return combined
-        else:
-            return []
+        return []
             
     def _recognize_paddleocr(self, image: np.ndarray) -> List[Dict[str, Any]]:
         """
@@ -295,14 +391,15 @@ class WheelRecognizer:
             识别结果列表
         """
         try:
-            result = self.paddle_engine.ocr(image, cls=True)
+            with self._engine_run_lock:
+                result = self.paddle_engine.ocr(image, cls=True)
             
             if result is None or len(result) == 0 or result[0] is None:
                 logger.warning("PaddleOCR未识别到文字")
                 return []
                 
             results = []
-            lines = result if isinstance(result, list) else []
+            lines = self._normalize_paddle_result(result)
             for line in lines:
                 try:
                     bbox = line[0]
@@ -336,6 +433,34 @@ class WheelRecognizer:
         except Exception as e:
             logger.error(f"PaddleOCR识别失败: {e}")
             return []
+    
+    @staticmethod
+    def _normalize_paddle_result(result: Any) -> List[Any]:
+        """
+        兼容不同 PaddleOCR 版本的结果层级
+        
+        2.6:   [[box, (text, confidence)], ...]
+        2.7+:  [[[box, (text, confidence)], ...]]
+        """
+        if not isinstance(result, list) or not result:
+            return []
+        
+        first = result[0]
+        if not isinstance(first, (list, tuple)) or len(first) < 2:
+            return result
+        
+        bbox = first[0]
+        rec = first[1]
+        is_flat_item = (
+            isinstance(bbox, (list, tuple)) and len(bbox) == 4 and
+            isinstance(bbox[0], (list, tuple)) and
+            isinstance(rec, (list, tuple)) and len(rec) >= 2 and
+            isinstance(rec[0], str)
+        )
+        if is_flat_item:
+            return result
+        
+        return first if isinstance(first, list) else result
             
     def _recognize_easyocr(self, image: np.ndarray) -> List[Dict[str, Any]]:
         """
@@ -350,21 +475,34 @@ class WheelRecognizer:
         try:
             allowlist = self.config.get("recognition.easyocr.allowlist", None)
             
-            result = self.easy_engine.readtext(
-                image,
-                allowlist=allowlist,
-                paragraph=False
-            )
+            easy_config = self.config.get("recognition.easyocr", {}) or {}
+            readtext_kwargs = {
+                "allowlist": allowlist,
+                "paragraph": easy_config.get("paragraph", False),
+            }
+            decoder = easy_config.get("decoder")
+            if decoder:
+                readtext_kwargs["decoder"] = decoder
+                if decoder == "beamsearch" and easy_config.get("beam_width"):
+                    readtext_kwargs["beamWidth"] = int(easy_config["beam_width"])
+            batch_size = easy_config.get("batch_size")
+            if batch_size:
+                readtext_kwargs["batch_size"] = int(batch_size)
+            
+            with self._engine_run_lock:
+                result = self.easy_engine.readtext(image, **readtext_kwargs)
             
             if not result:
                 logger.warning("EasyOCR未识别到文字")
                 return []
                 
             results = []
-            for bbox, text, confidence in result:
+            for raw_bbox, text, confidence in result:
+                # EasyOCR 返回 numpy 数组,转成原生 int 才能 JSON 序列化
+                bbox = np.asarray(raw_bbox).astype(int).tolist()
                 results.append({
-                    "text": text,
-                    "confidence": confidence,
+                    "text": str(text),
+                    "confidence": float(confidence),
                     "bbox": bbox,
                     "orientation": "horizontal"
                 })
@@ -377,13 +515,14 @@ class WheelRecognizer:
             return []
             
     def recognize_batch(self, image_paths: List[Union[str, Path]], 
-                       parallel: bool = True) -> List[Dict[str, Any]]:
+                       parallel: bool = True, **recognize_kwargs) -> List[Dict[str, Any]]:
         """
         批量识别图片
         
         Args:
             image_paths: 图片路径列表
-            parallel: 是否并行处理
+            parallel: 是否并行处理(引擎推理内部串行,并行主要加速图片读取与预处理)
+            recognize_kwargs: 透传给 recognize 的请求级参数
             
         Returns:
             识别结果列表
@@ -396,11 +535,14 @@ class WheelRecognizer:
             num_workers = self.config.get("system.num_workers", 4)
             
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
-                results = list(executor.map(self.recognize, image_paths))
+                results = list(executor.map(
+                    lambda path: self.recognize(path, **recognize_kwargs),
+                    image_paths
+                ))
         else:
             # 串行处理
             for image_path in image_paths:
-                result = self.recognize(image_path)
+                result = self.recognize(image_path, **recognize_kwargs)
                 results.append(result)
                 
         logger.info(f"批量识别完成: 共 {len(image_paths)} 张图片")
@@ -470,8 +612,10 @@ class WheelRecognizer:
                            
         # 保存图片
         if output_path is not None:
-            cv2.imwrite(str(output_path), result_image)
-            logger.info(f"可视化结果已保存到: {output_path}")
+            if imwrite(output_path, result_image):
+                logger.info(f"可视化结果已保存到: {output_path}")
+            else:
+                logger.error(f"可视化结果保存失败: {output_path}")
             
         return result_image
     
@@ -600,28 +744,31 @@ class WheelRecognizer:
         }
     
     def _apply_cloud_ocr_fallback(self, local_results: List[Dict[str, Any]], 
-                                   image: np.ndarray) -> List[Dict[str, Any]]:
+                                   image: np.ndarray,
+                                   force: bool = False) -> List[Dict[str, Any]]:
         """
         智能云OCR备用策略
         
         Args:
             local_results: 本地OCR识别结果
             image: 预处理后的图像
+            force: 本地引擎不可用时强制使用云OCR
             
         Returns:
             优化后的识别结果
         """
-        # 如果云OCR未启用,直接返回本地结果
         if self.cloud_ocr is None:
+            for result in local_results:
+                result.setdefault("source", "local_ocr")
             return local_results
         
         cloud_config = self.config.get("recognition.cloud_ocr", {})
         
         # 检查是否需要使用云OCR
-        use_cloud = False
-        reason = ""
+        use_cloud = bool(force)
+        reason = "本地OCR引擎不可用" if force else ""
         
-        if cloud_config.get("use_as_fallback", True):
+        if not use_cloud and cloud_config.get("use_as_fallback", True):
             # 策略1: 识别结果数量少
             min_results = cloud_config.get("fallback_min_results", 2)
             if len(local_results) < min_results:
@@ -636,46 +783,55 @@ class WheelRecognizer:
                     use_cloud = True
                     reason = f"平均置信度{avg_confidence:.2f}低于阈值{threshold}"
         
-        # 如果需要使用云OCR
-        if use_cloud:
-            logger.info(f"触发云OCR备用策略: {reason}")
-            
-            try:
-                # 保存临时图片
-                import tempfile
-                import os
-                temp_path = os.path.join(tempfile.gettempdir(), f"cloud_ocr_{int(time.time())}.jpg")
-                cv2.imwrite(temp_path, image)
-                
-                # 调用云OCR
-                cloud_results = self.cloud_ocr.recognize(temp_path)
-                
-                # 清理临时文件
-                try:
-                    os.remove(temp_path)
-                except:
-                    pass
-                
-                # 对比云OCR和本地OCR结果
-                if cloud_results and len(cloud_results) > len(local_results):
-                    logger.info(f"云OCR识别效果更好: 本地{len(local_results)}个 vs 云端{len(cloud_results)}个")
-                    # 标记结果来源
-                    for result in cloud_results:
-                        result['source'] = 'cloud_ocr'
-                    return cloud_results
-                else:
-                    logger.info(f"本地OCR结果更优或相当,继续使用本地结果")
-                    for result in local_results:
-                        result['source'] = 'local_ocr'
-                    return local_results
-                    
-            except Exception as e:
-                logger.error(f"云OCR调用失败,使用本地结果: {e}")
-                for result in local_results:
-                    result['source'] = 'local_ocr'
-                return local_results
+        if not use_cloud:
+            for result in local_results:
+                result["source"] = "local_ocr"
+            return local_results
         
-        # 不需要云OCR,返回本地结果
+        logger.info(f"触发云OCR备用策略: {reason}")
+        
+        temp_path = new_temp_path(".jpg")
+        try:
+            if not imwrite(temp_path, image):
+                logger.error("云OCR临时图片写入失败,使用本地结果")
+                for result in local_results:
+                    result["source"] = "local_ocr"
+                return local_results
+            
+            cloud_results = self.cloud_ocr.recognize(str(temp_path))
+        except Exception as e:
+            logger.error(f"云OCR调用失败,使用本地结果: {e}")
+            cloud_results = []
+        finally:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
+        
+        if cloud_results and self._cloud_result_is_better(cloud_results, local_results):
+            logger.info(f"采用云OCR结果: 本地{len(local_results)}个 vs 云端{len(cloud_results)}个")
+            for result in cloud_results:
+                result["source"] = "cloud_ocr"
+            return cloud_results
+        
+        logger.info("本地OCR结果更优或相当,继续使用本地结果")
         for result in local_results:
-            result['source'] = 'local_ocr'
+            result["source"] = "local_ocr"
         return local_results
+    
+    @staticmethod
+    def _cloud_result_is_better(cloud_results: List[Dict[str, Any]], 
+                                local_results: List[Dict[str, Any]]) -> bool:
+        """比较云OCR与本地OCR结果,结果数量优先,数量相同时比较平均置信度"""
+        if not local_results:
+            return True
+        
+        cloud_count = len(cloud_results)
+        local_count = len(local_results)
+        if cloud_count != local_count:
+            return cloud_count > local_count
+        
+        cloud_conf = sum(r.get("confidence", 0) for r in cloud_results) / cloud_count
+        local_conf = sum(r.get("confidence", 0) for r in local_results) / local_count
+        return cloud_conf >= local_conf + 0.05

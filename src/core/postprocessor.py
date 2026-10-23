@@ -4,21 +4,30 @@
 """
 
 import re
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Optional, Tuple
 from loguru import logger
 
 
 class PostProcessor:
     """后处理器"""
     
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, overrides: Optional[dict] = None):
         """
         初始化后处理器
         
         Args:
             config: 后处理配置字典
+            overrides: 本次请求的临时覆盖参数
         """
         self.config = config
+        self.overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
+        self._refresh()
+        
+    def _refresh(self):
+        """每次处理前重新读取配置,使运行时调整的参数能够生效"""
+        config = dict(self.config)
+        config.update(self.overrides)
+        
         self.min_confidence = config.get("min_confidence", 0.6)
         self.min_length = config.get("min_length", 1)
         self.max_length = config.get("max_length", 30)
@@ -41,16 +50,20 @@ class PostProcessor:
             "center_region_ratio": config.get("center_region_ratio", 0.6)  # 中心区域比例
         }
         
-    def process(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def process(self, results: List[Dict[str, Any]], 
+                image_shape: Optional[Tuple[int, ...]] = None) -> List[Dict[str, Any]]:
         """
         执行完整的后处理流程
         
         Args:
             results: 原始识别结果列表
+            image_shape: 原图尺寸(高度, 宽度, ...),用于区域过滤
             
         Returns:
             后处理后的结果列表
         """
+        self._refresh()
+        
         if not results:
             return []
             
@@ -58,7 +71,7 @@ class PostProcessor:
         
         # 区域过滤(过滤非轮毂文字,如贴纸、标签等)
         if self.enable_region_filter:
-            results = self._filter_by_region(results)
+            results = self._filter_by_region(results, image_shape)
         
         # 置信度过滤
         results = self._filter_by_confidence(results)
@@ -83,6 +96,9 @@ class PostProcessor:
             supplemented = []
             existing_texts = [str(r.get("text", "")) for r in results]
             for item in sorted(orig_results, key=lambda x: x.get("confidence", 0), reverse=True):
+                # 补足结果同样遵守置信度下限,避免绕过用户指定的阈值
+                if float(item.get("confidence", 0) or 0) < self.min_confidence:
+                    continue
                 txt = str(item.get("text", ""))
                 # 避免重复
                 if any(self._calculate_similarity(txt, et) >= self.similarity_threshold for et in existing_texts):
@@ -153,12 +169,14 @@ class PostProcessor:
         logger.info(f"置信度过滤: {len(results)} -> {len(filtered)}")
         return filtered
     
-    def _filter_by_region(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _filter_by_region(self, results: List[Dict[str, Any]], 
+                          image_shape: Optional[Tuple[int, ...]] = None) -> List[Dict[str, Any]]:
         """
         根据区域特征过滤(过滤贴纸、标签等非轮毂文字)
         
         Args:
             results: 识别结果列表
+            image_shape: 原图尺寸(高度, 宽度, ...)
             
         Returns:
             过滤后的结果列表
@@ -166,19 +184,23 @@ class PostProcessor:
         if not results:
             return []
         
-        # 计算图像尺寸(从第一个bbox推断,假设图像大小)
-        image_width = 0
-        image_height = 0
-        for result in results:
-            bbox = result.get("bbox", [])
-            if bbox and len(bbox) >= 2:
-                try:
-                    x_coords = [point[0] for point in bbox]
-                    y_coords = [point[1] for point in bbox]
-                    image_width = max(image_width, max(x_coords))
-                    image_height = max(image_height, max(y_coords))
-                except (IndexError, TypeError):
-                    continue
+        if image_shape and len(image_shape) >= 2:
+            image_height = float(image_shape[0])
+            image_width = float(image_shape[1])
+        else:
+            # 兼容旧调用:没有图像尺寸时按 bbox 范围估算,并记录警告
+            image_width = 0
+            image_height = 0
+            for result in results:
+                bbox = result.get("bbox", [])
+                if bbox and len(bbox) >= 2:
+                    try:
+                        x_coords = [point[0] for point in bbox]
+                        y_coords = [point[1] for point in bbox]
+                        image_width = max(image_width, max(x_coords))
+                        image_height = max(image_height, max(y_coords))
+                    except (IndexError, TypeError):
+                        continue
         
         if image_width == 0 or image_height == 0:
             logger.warning("无法获取图像尺寸,跳过区域过滤")

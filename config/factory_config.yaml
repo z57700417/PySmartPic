@@ -1,0 +1,124 @@
+# 工厂内网离线部署专用配置
+# 特点: 纯本地运行、无外网依赖、GPU加速、低延迟
+
+# 预处理配置 - 平衡质量与速度
+preprocessing:
+  enable: true
+  brightness_contrast:
+    enable: true
+    clip_limit: 3.0
+    tile_size: [8, 8]
+  denoise:
+    enable: true
+    method: "bilateral"
+    kernel_size: 5
+    sigma: 1.5
+  edge_enhancement:
+    enable: false  # 关闭以提升速度
+  binarization:
+    enable: false  # 关闭以提升速度
+  morphology:
+    enable: false  # 关闭以提升速度
+
+# 文字检测配置 - 针对轮毂优化
+detection:
+  engine: "paddleocr"
+  paddleocr:
+    det_db_thresh: 0.1
+    det_db_box_thresh: 0.2
+    det_db_unclip_ratio: 2.0
+    max_side_len: 1280  # 降低分辨率以提升速度
+    use_dilation: true
+
+# 文字识别配置 - 只用PaddleOCR，初始化最快
+recognition:
+  engine: "paddleocr"
+  paddleocr:
+    rec_algorithm: "SVTR_LCNet"
+    rec_batch_num: 6
+    rec_image_shape: [3, 48, 320]
+    max_text_length: 25
+    lang: "en"
+  # 云OCR - 完全禁用
+  cloud_ocr:
+    enabled: false
+    provider: "aliyun"
+    use_as_fallback: false
+
+# 后处理配置 - 针对轮毂编号优化
+postprocessing:
+  min_confidence: 0.3
+  min_length: 1
+  max_length: 30
+  enable_char_filter: true
+  allowed_chars: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-/. "
+  enable_region_filter: false  # 关闭区域过滤，避免误删轮毂文字
+  min_area_ratio: 0.0001
+  max_area_ratio: 0.1
+  min_aspect_ratio: 0.1
+  max_aspect_ratio: 15
+  center_region_only: false
+  center_region_ratio: 0.6
+  enable_correction: true
+  correction_rules:
+    - ["O", "0"]
+    - ["I", "1", "l"]
+    - ["S", "5"]
+    - ["Z", "2"]
+    - ["B", "8"]
+    - ["G", "6"]
+  enable_deduplication: true
+  similarity_threshold: 0.85
+  min_results: 1
+
+# 多角度融合配置
+multi_angle:
+  fusion_method: "voting"
+  min_images: 2
+  max_images: 10
+  alignment_method: "hybrid"
+  return_alternatives: false  # 关闭以提升速度
+  alternative_threshold: 0.85
+
+# 系统配置 - 工厂环境优化
+system:
+  use_gpu: true
+  gpu_id: 0
+  num_workers: 8
+  log_level: "INFO"
+  model_cache_dir: "./models"
+  temp_dir: "./temp"
+  output_dir: "./output"
+
+# 可视化配置
+visualization:
+  enable: false  # 工厂环境默认关闭，需要时开启
+  draw_bbox: true
+  draw_text: true
+  draw_confidence: true
+  bbox_color: [0, 255, 0]
+  text_color: [255, 0, 0]
+  font_scale: 0.6
+  thickness: 2
+
+# 工厂实时识别专用配置
+factory:
+  # 监控文件夹路径
+  watch_dir: "./test_images"
+  # 输出结果路径
+  result_dir: "./output"
+  # 处理间隔(秒)
+  process_interval: 0.5
+  # 是否移动已处理文件
+  move_processed: true
+  processed_dir: "./processed"
+  # 是否保存预处理图片
+  save_preprocessed: false
+  # 结果输出格式: json, csv, database
+  output_format: "json"
+  # 是否启用批量处理模式
+  batch_mode: false
+  # 批量处理等待时间(秒)
+  batch_wait_time: 2.0
+  # 批量处理最大数量
+  batch_max_size: 10

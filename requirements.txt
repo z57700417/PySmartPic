@@ -1,6 +1,7 @@
 # 核心OCR引擎
-paddlepaddle>=2.5.0
-paddleocr>=2.7.0
+# PaddleOCR 3.x 移除了 use_gpu/show_log/cls 等参数,当前代码基于 2.x API
+paddlepaddle>=2.5.0,<3.0.0
+paddleocr>=2.6.0,<3.0.0
 easyocr>=1.7.0
 
 # 图像处理

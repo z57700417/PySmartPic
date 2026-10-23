@@ -5,12 +5,30 @@
 
 import base64
 import json
-import time
-from typing import List, Dict, Any
-from loguru import logger
-import cv2
-import numpy as np
 import os
+from typing import List, Dict, Any, Optional
+
+import cv2
+from loguru import logger
+
+from .image_io import imread
+
+# 云OCR凭据的环境变量名,优先于配置文件
+_CREDENTIAL_ENV = {
+    "aliyun": {
+        "access_key_id": "ALIYUN_ACCESS_KEY_ID",
+        "access_key_secret": "ALIYUN_ACCESS_KEY_SECRET",
+    },
+    "tencent": {
+        "secret_id": "TENCENTCLOUD_SECRET_ID",
+        "secret_key": "TENCENTCLOUD_SECRET_KEY",
+    },
+    "baidu": {
+        "app_id": "BAIDU_OCR_APP_ID",
+        "api_key": "BAIDU_OCR_API_KEY",
+        "secret_key": "BAIDU_OCR_SECRET_KEY",
+    },
+}
 
 
 class CloudOCREngine:
@@ -20,10 +38,41 @@ class CloudOCREngine:
         self.config = config
         self.enabled = config.get("enabled", False)
         self.provider = config.get("provider", "aliyun")
+        self.available = self.enabled and self.is_configured()
+        
+        if self.enabled and not self.available:
+            logger.warning(
+                f"云OCR已启用但 {self.provider} 凭据未配置，云OCR将被跳过。"
+                f"请通过环境变量配置: {', '.join(_CREDENTIAL_ENV.get(self.provider, {}).values())}"
+            )
+    
+    def _credential(self, key: str) -> Optional[str]:
+        """读取凭据,环境变量优先,配置文件作为兜底,拒绝占位符"""
+        env_name = _CREDENTIAL_ENV.get(self.provider, {}).get(key)
+        if env_name:
+            value = os.environ.get(env_name)
+            if value:
+                return value.strip()
+        
+        value = (self.config.get(self.provider, {}) or {}).get(key)
+        if not value:
+            return None
+        
+        value = str(value).strip()
+        if value.startswith("YOUR_"):
+            return None
+        return value
+    
+    def is_configured(self) -> bool:
+        """检查当前提供商的凭据是否齐全"""
+        keys = _CREDENTIAL_ENV.get(self.provider)
+        if not keys:
+            return False
+        return all(self._credential(key) for key in keys)
         
     def recognize(self, image_path: str) -> List[Dict[str, Any]]:
         """识别图片中的文字"""
-        if not self.enabled:
+        if not self.available:
             return []
             
         if self.provider == "aliyun":
@@ -41,18 +90,16 @@ class CloudOCREngine:
         try:
             from aliyunsdkcore.client import AcsClient
             from aliyunsdkocr.request.v20191230 import RecognizeCharacterRequest
-            import requests
-            import uuid
             
-            access_key_id = self.config.get("aliyun", {}).get("access_key_id")
-            access_key_secret = self.config.get("aliyun", {}).get("access_key_secret")
+            access_key_id = self._credential("access_key_id")
+            access_key_secret = self._credential("access_key_secret")
             
             if not access_key_id or not access_key_secret:
                 logger.error("阿里云OCR配置缺失")
                 return []
             
             # 读取图片并检查尺寸
-            image = cv2.imread(image_path)
+            image = imread(image_path)
             if image is None:
                 logger.error("无法读取图片文件")
                 return []
@@ -86,20 +133,20 @@ class CloudOCREngine:
                 logger.info(f"进一步压缩后数据大小: {len(image_data)} bytes")
             
             # 创建客户端
-            client = AcsClient(access_key_id, access_key_secret, 'cn-shanghai')
+            region = self.config.get("aliyun", {}).get("region", "cn-shanghai")
+            client = AcsClient(access_key_id, access_key_secret, region)
             
             # 创建请求
             request = RecognizeCharacterRequest.RecognizeCharacterRequest()
             request.set_accept_format('json')
             
             # 使用base64数据URL（确保格式正确）
-            import base64
             image_base64 = base64.b64encode(image_data).decode('utf-8')
             request.set_ImageURL(f"data:image/jpeg;base64,{image_base64}")
             
             # 设置必需参数
             request.set_OutputProbability(True)  # 设置输出概率为True（必需参数）
-            request.set_MinHeight(8)  # 最小高度
+            request.set_MinHeight(int(self.config.get("aliyun", {}).get("min_size", 8)))  # 最小高度
             
             # 发送请求
             response = client.do_action_with_exception(request)
@@ -145,8 +192,8 @@ class CloudOCREngine:
             from tencentcloud.common import credential
             from tencentcloud.ocr.v20181119 import ocr_client, models
             
-            secret_id = self.config.get("tencent", {}).get("secret_id")
-            secret_key = self.config.get("tencent", {}).get("secret_key")
+            secret_id = self._credential("secret_id")
+            secret_key = self._credential("secret_key")
             
             if not secret_id or not secret_key:
                 logger.error("腾讯云OCR配置缺失")
@@ -189,9 +236,9 @@ class CloudOCREngine:
         try:
             from aip import AipOcr
             
-            app_id = self.config.get("baidu", {}).get("app_id")
-            api_key = self.config.get("baidu", {}).get("api_key")
-            secret_key = self.config.get("baidu", {}).get("secret_key")
+            app_id = self._credential("app_id")
+            api_key = self._credential("api_key")
+            secret_key = self._credential("secret_key")
             
             if not all([app_id, api_key, secret_key]):
                 logger.error("百度云OCR配置缺失")
@@ -269,32 +316,19 @@ class CloudOCREngine:
 
 # 配置示例
 """
-在 config/default_config.yaml 中添加:
+在 config/default_config.yaml 中启用云OCR:
 
 recognition:
   cloud_ocr:
-    enabled: false  # 是否启用云OCR
+    enabled: true
     provider: aliyun  # aliyun, tencent, baidu
-    
-    # 级联策略
-    use_as_fallback: true  # 作为本地OCR的备用方案
-    fallback_confidence_threshold: 0.7  # 低于此置信度时使用云OCR
-    
-    # 阿里云配置
-    aliyun:
-      access_key_id: YOUR_ACCESS_KEY_ID
-      access_key_secret: YOUR_ACCESS_KEY_SECRET
-    
-    # 腾讯云配置
-    tencent:
-      secret_id: YOUR_SECRET_ID
-      secret_key: YOUR_SECRET_KEY
-    
-    # 百度云配置
-    baidu:
-      app_id: YOUR_APP_ID
-      api_key: YOUR_API_KEY
-      secret_key: YOUR_SECRET_KEY
+    use_as_fallback: true
+    fallback_confidence_threshold: 0.7
+
+凭据通过环境变量(或项目根目录 .env)提供,不要写入配置文件:
+  ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET
+  TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY
+  BAIDU_OCR_APP_ID / BAIDU_OCR_API_KEY / BAIDU_OCR_SECRET_KEY
 """
 
 # 使用示例

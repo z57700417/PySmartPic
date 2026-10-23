@@ -1,49 +1,53 @@
 # 汽车轮毂字母识别系统 - 默认配置文件
 
-# 预处理配置
+# 预处理配置 - 优化增强版本
 preprocessing:
   enable: true
-  # 亮度对比度调整
+  # 预处理后未识别到文字时,回退到原图重试
+  fallback_to_original: true
+  # 亮度对比度调整 - 增强版
   brightness_contrast:
     enable: true
-    clip_limit: 3.0
+    clip_limit: 4.0  # 从3.0增加到4.0,更强对比度
     tile_size: [4, 4]
-  # 去噪处理
+  # 去噪处理 - 优化参数
   denoise:
     enable: true
     method: "bilateral"  # gaussian, median, bilateral
-    kernel_size: 5
-    sigma: 1.5
-  # 边缘增强
+    kernel_size: 9  # 从5增加到9,更强去噪
+    sigma: 2.0  # 从1.5增加到2.0
+  # 边缘增强 - 启用更大核
   edge_enhancement:
     enable: true
     method: "laplacian"  # sobel, laplacian
-    kernel_size: 3
-  # 二值化
+    kernel_size: 5  # 从3增加到5,更强边缘增强
+  # 二值化 - 启用自适应阈值
   binarization:
-    enable: false
-    method: "otsu"  # adaptive, otsu
-    block_size: 11
-    c_value: 2
-  # 形态学处理
+    enable: true  # 从false改为true
+    method: "adaptive"  # adaptive, otsu
+    block_size: 15  # 从11增加到15
+    c_value: 3  # 从2增加到3
+  # 形态学处理 - 更精细处理
   morphology:
     enable: true
     operation: "close"  # dilate, erode, open, close
-    kernel_size: [3, 3]
+    kernel_size: [2, 2]  # 从[3,3]减小到[2,2],更精细
 
-# 文字检测配置
+# 文字检测配置 - 优化版
 detection:
   engine: "paddleocr"  # paddleocr
   paddleocr:
-    det_db_thresh: 0.1  # 降低检测阈值,提高敏感度(原0.2)
-    det_db_box_thresh: 0.2  # 降低框阈值(原0.25)
-    det_db_unclip_ratio: 2.0  # 增大展开比例,更容易检测到小文字(原1.6)
-    max_side_len: 960
-    use_dilation: false
+    det_db_thresh: 0.05  # 从0.1降低到0.05,更高敏感度
+    det_db_box_thresh: 0.15  # 从0.2降低到0.15,更宽松框阈值
+    det_db_unclip_ratio: 2.5  # 从2.0增加到2.5,更大展开比例
+    max_side_len: 1920  # 从960增加到1920,保持更高分辨率
+    use_dilation: true  # 从false改为true,启用膨胀操作
 
 # 文字识别配置
 recognition:
-  engine: "paddleocr"  # paddleocr, easyocr, auto
+  # auto: PaddleOCR 优先,初始化失败时回退 EasyOCR
+  # paddleocr / easyocr: 仅使用指定引擎
+  engine: "auto"  # paddleocr, easyocr, auto
   paddleocr:
     rec_algorithm: "SVTR_LCNet"
     rec_batch_num: 6
@@ -58,42 +62,43 @@ recognition:
     allowlist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-×/. "
     paragraph: false
   
-  # 云端OCR配置
+  # 云端OCR配置 - 默认关闭,需要时显式开启
   cloud_ocr:
-    enabled: false  # 启用云OCR作为备用引擎
+    enabled: false
     provider: "aliyun"  # aliyun, tencent, baidu
     
     # 智能切换策略
-    use_as_fallback: true  # 作为本地OCR的备用方案
-    fallback_confidence_threshold: 0.7  # 低于此置信度时使用云OCR
-    fallback_min_results: 2  # 本地识别结果少于此数量时使用云OCR
+    use_as_fallback: true
+    fallback_confidence_threshold: 0.6
+    fallback_min_results: 1
     
-    # 阿里云配置 (请填写您的密钥)
+    # 凭据通过环境变量提供,禁止写入配置文件:
+    #   ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET
+    #   TENCENTCLOUD_SECRET_ID / TENCENTCLOUD_SECRET_KEY
+    #   BAIDU_OCR_APP_ID / BAIDU_OCR_API_KEY / BAIDU_OCR_SECRET_KEY
     aliyun:
-      access_key_id: "xxx"  # 请替换为您的AccessKey ID
-      access_key_secret: "xxxx"  # 请替换为您的AccessKey Secret
-      endpoint: "ocr-api.cn-hangzhou.aliyuncs.com"
-      min_size: 8  # 最小字号
+      region: "cn-shanghai"
+      min_size: 6  # 检测的最小文字高度
 
-# 后处理配置
+# 后处理配置 - 优化版
 postprocessing:
-  # 置信度过滤
-  min_confidence: 0.4  # 降低置信度阈值,避免过滤正确结果(原0.6)
+  # 置信度过滤 - 更宽松的阈值
+  min_confidence: 0.3  # 从0.4降低到0.3,接受更多潜在正确结果
   # 长度过滤
   min_length: 1
   max_length: 30
-  # 字符类型过滤
-  enable_char_filter: true
-  allowed_chars: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-  # 区域过滤(过滤贴纸、标签等非轮毂文字)
-  enable_region_filter: false  # 禁用区域过滤(效果不理想)
-  min_area_ratio: 0.0003      # 最小面积比例(过滤过小噪点)
-  max_area_ratio: 0.012       # 最大面积比例(降低阈值,更严格过滤大标签)
-  min_aspect_ratio: 0.3        # 最小宽高比
-  max_aspect_ratio: 8          # 最大宽高比
-  center_region_only: false    # 是否只保留中心区域(可设为true过滤边缘文字)
-  center_region_ratio: 0.7     # 中心区域比例
-  # 相似字符纠正
+  # 字符类型过滤 - 暂时放宽限制
+  enable_char_filter: false  # 从true改为false,临时禁用字符过滤
+  allowed_chars: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-×/. "  # 扩展允许字符
+  # 区域过滤 - 优化参数
+  enable_region_filter: true  # 从false改为true,启用区域过滤
+  min_area_ratio: 0.0005      # 从0.0003增加到0.0005,过滤更小噪点
+  max_area_ratio: 0.02        # 从0.012增加到0.02,宽松过滤大标签
+  min_aspect_ratio: 0.2        # 从0.3降低到0.2,允许更窄的文字
+  max_aspect_ratio: 10         # 从8增加到10,允许更宽的文字
+  center_region_only: false    # 是否只保留中心区域
+  center_region_ratio: 0.8     # 从0.7增加到0.8,更关注中心区域
+  # 相似字符纠正 - 扩展纠正规则
   enable_correction: true
   correction_rules:
     - ["O", "0"]  # O与0
@@ -101,10 +106,12 @@ postprocessing:
     - ["S", "5"]  # S与5
     - ["Z", "2"]  # Z与2
     - ["B", "8"]  # B与8
-  # 结果去重
+    - ["G", "6"]  # G与6
+    - ["D", "0"]  # D与0
+  # 结果去重 - 更宽松的去重
   enable_deduplication: true
-  similarity_threshold: 0.9
-  min_results: 4
+  similarity_threshold: 0.85  # 从0.9降低到0.85,更宽松去重
+  min_results: 2  # 从4降低到2,降低最小结果要求
 
 # 多角度融合配置
 multi_angle:

@@ -32,7 +32,7 @@ class ImagePreprocessor:
         Returns:
             预处理后的图像
         """
-        if not self.enable:
+        if not self.config.get("enable", self.enable):
             return image
             
         result = image.copy()

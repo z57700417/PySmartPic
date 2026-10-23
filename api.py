@@ -4,17 +4,16 @@ Web API服务
 """
 
 import os
-import tempfile
-import uuid
 from pathlib import Path
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, send_from_directory
 from flask_cors import CORS
-from werkzeug.utils import secure_filename
 from loguru import logger
 
 from src.core.config import Config
-from src.core.recognizer import WheelRecognizer
+from src.core.image_io import imread, imwrite
 from src.core.multi_angle_fusion import MultiAngleFusion
+from src.core.recognizer import WheelRecognizer
+from src.core.tempfiles import cleanup_old_files, new_temp_path, resolve_temp_file
 import cv2
 import numpy as np
 
@@ -26,10 +25,17 @@ CORS(app)
 # 配置
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB最大文件大小
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'bmp', 'tiff', 'webp'}
+VALID_ENGINES = {'auto', 'paddleocr', 'easyocr'}
 
 # 全局变量
 recognizer = None
 config = None
+
+
+@app.route('/')
+def index():
+    """返回 Web 演示页面"""
+    return send_from_directory('.', 'web_demo.html')
 
 
 def allowed_file(filename):
@@ -62,7 +68,7 @@ def health_check():
 
 def enhance_image_for_ocr(image_path, scale_factor=3.0):
     """增强图像用于OCR识别"""
-    image = cv2.imread(image_path)
+    image = imread(image_path)
     if image is None:
         return None
     
@@ -198,9 +204,15 @@ def recognize():
             "error": "不支持的文件格式"
         }), 400
         
+    created_files = []
     try:
         # 获取参数
-        engine = request.form.get('engine', 'auto')
+        engine = request.form.get('engine', 'auto').strip().lower()
+        if engine not in VALID_ENGINES:
+            return jsonify({
+                "success": False,
+                "error": f"不支持的识别引擎: {engine}"
+            }), 400
         visualize = request.form.get('visualize', 'false').lower() == 'true'
         confidence_threshold = float(request.form.get('confidence_threshold', '0.6'))
         enhance = request.form.get('enhance', 'false').lower() == 'true'  # 是否启用增强
@@ -209,36 +221,31 @@ def recognize():
         center_only = request.form.get('center_only', 'false').lower() == 'true'  # 只识别中心
         
         # 保存临时文件
-        temp_dir = tempfile.gettempdir()
-        temp_filename = f"{uuid.uuid4()}_{secure_filename(file.filename)}"
-        temp_path = os.path.join(temp_dir, temp_filename)
-        file.save(temp_path)
+        suffix = Path(file.filename).suffix.lower()
+        if suffix not in {'.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp'}:
+            suffix = '.jpg'
+        temp_path = new_temp_path(suffix)
+        created_files.append(temp_path)
+        file.save(str(temp_path))
         
         # 图像增强处理
         if enhance:
-            enhanced_image = enhance_image_for_ocr(temp_path, scale_factor)
+            enhanced_image = enhance_image_for_ocr(str(temp_path), scale_factor)
             if enhanced_image is not None:
-                enhanced_path = os.path.join(temp_dir, f"enhanced_{temp_filename}")
-                cv2.imwrite(enhanced_path, enhanced_image)
-                temp_path = enhanced_path
-                logger.info(f"应用图像增强处理 (放大{scale_factor}x)")
-        
-        # 更新配置
-        config.set("recognition.engine", engine)
-        config.set("postprocessing.min_confidence", confidence_threshold)
-        config.set("postprocessing.enable_region_filter", region_filter)
-        config.set("postprocessing.center_region_only", center_only)
-        
-        # 如果启用增强,使用更宽松的检测参数
-        if enhance:
-            config.set("detection.paddleocr.det_db_thresh", 0.05)  # 更低的阈值,提高敏感度
-            config.set("detection.paddleocr.det_db_box_thresh", 0.1)  # 更宽松的框阈值
-            config.set("detection.paddleocr.det_db_unclip_ratio", 2.5)  # 更大的展开比例
-            config.set("preprocessing.enable", True)  # 启用额外预处理
-            config.set("postprocessing.min_confidence", 0.3)  # 降低置信度阈值
+                enhanced_path = new_temp_path('.jpg')
+                if imwrite(enhanced_path, enhanced_image):
+                    created_files.append(enhanced_path)
+                    temp_path = enhanced_path
+                    logger.info(f"应用图像增强处理 (放大{scale_factor}x)")
         
         # 执行识别
-        result = recognizer.recognize(temp_path)
+        result = recognizer.recognize(
+            str(temp_path),
+            engine=engine,
+            min_confidence=confidence_threshold,
+            enable_region_filter=region_filter,
+            center_region_only=center_only,
+        )
         
         # 添加增强信息到结果
         if enhance:
@@ -246,25 +253,32 @@ def recognize():
             result["scale_factor"] = scale_factor
         
         # 可视化
-        visualization_path = None
         if visualize and result.get("success", False):
-            vis_filename = f"{uuid.uuid4()}_result.jpg"
-            visualization_path = os.path.join(temp_dir, vis_filename)
-            recognizer.visualize(temp_path, result, visualization_path)
-            result["visualization_url"] = f"/api/visualization/{vis_filename}"
-            
-        # 清理临时文件
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+            cleanup_old_files()
+            vis_path = new_temp_path('.jpg')
+            recognizer.visualize(str(temp_path), result, str(vis_path))
+            result["visualization_url"] = f"/api/visualization/{vis_path.name}"
             
         return jsonify(result)
         
+    except ValueError as e:
+        return jsonify({
+            "success": False,
+            "error": f"参数格式错误: {e}"
+        }), 400
     except Exception as e:
         logger.error(f"识别失败: {e}")
         return jsonify({
             "success": False,
             "error": str(e)
         }), 500
+    finally:
+        for path in created_files:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
 
 
 @app.route('/api/recognize/batch', methods=['POST'])
@@ -286,25 +300,23 @@ def recognize_batch():
             "error": "图片列表为空"
         }), 400
         
+    temp_paths = []
     try:
         # 获取参数
-        engine = request.form.get('engine', 'auto')
+        engine = request.form.get('engine', 'auto').strip().lower()
+        if engine not in VALID_ENGINES:
+            return jsonify({
+                "success": False,
+                "error": f"不支持的识别引擎: {engine}"
+            }), 400
         parallel = request.form.get('parallel', 'true').lower() == 'true'
         confidence_threshold = float(request.form.get('confidence_threshold', '0.6'))
         
-        # 更新配置
-        config.set("recognition.engine", engine)
-        config.set("postprocessing.min_confidence", confidence_threshold)
-        
         # 保存临时文件
-        temp_dir = tempfile.gettempdir()
-        temp_paths = []
-        
         for file in files:
             if file and allowed_file(file.filename):
-                temp_filename = f"{uuid.uuid4()}_{secure_filename(file.filename)}"
-                temp_path = os.path.join(temp_dir, temp_filename)
-                file.save(temp_path)
+                temp_path = new_temp_path('.jpg')
+                file.save(str(temp_path))
                 temp_paths.append(temp_path)
                 
         if not temp_paths:
@@ -314,12 +326,12 @@ def recognize_batch():
             }), 400
             
         # 批量识别
-        results = recognizer.recognize_batch(temp_paths, parallel=parallel)
-        
-        # 清理临时文件
-        for temp_path in temp_paths:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
+        results = recognizer.recognize_batch(
+            temp_paths,
+            parallel=parallel,
+            engine=engine,
+            min_confidence=confidence_threshold,
+        )
                 
         return jsonify({
             "success": True,
@@ -327,12 +339,24 @@ def recognize_batch():
             "results": results
         })
         
+    except ValueError as e:
+        return jsonify({
+            "success": False,
+            "error": f"参数格式错误: {e}"
+        }), 400
     except Exception as e:
         logger.error(f"批量识别失败: {e}")
         return jsonify({
             "success": False,
             "error": str(e)
         }), 500
+    finally:
+        for temp_path in temp_paths:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
 
 
 @app.route('/api/recognize/multi-angle', methods=['POST'])
@@ -354,9 +378,16 @@ def recognize_multi_angle():
             "error": "至少需要2张图片"
         }), 400
         
+    created_files = []
+    temp_paths = []
     try:
         # 获取参数
-        engine = request.form.get('engine', 'auto')
+        engine = request.form.get('engine', 'auto').strip().lower()
+        if engine not in VALID_ENGINES:
+            return jsonify({
+                "success": False,
+                "error": f"不支持的识别引擎: {engine}"
+            }), 400
         fusion_method = request.form.get('fusion_method', 'voting')
         visualize = request.form.get('visualize', 'false').lower() == 'true'
         confidence_threshold = float(request.form.get('confidence_threshold', '0.6'))
@@ -366,39 +397,21 @@ def recognize_multi_angle():
         region_filter = request.form.get('region_filter', 'false').lower() == 'true'  # 区域过滤
         center_only = request.form.get('center_only', 'false').lower() == 'true'  # 只识别中心
         
-        # 更新配置
-        config.set("recognition.engine", engine)
-        config.set("postprocessing.min_confidence", confidence_threshold)
-        config.set("multi_angle.fusion_method", fusion_method)
-        config.set("multi_angle.return_alternatives", return_alternatives)
-        config.set("postprocessing.enable_region_filter", region_filter)
-        config.set("postprocessing.center_region_only", center_only)
-        
-        # 如果启用增强,使用更宽松的检测参数
-        if enhance:
-            config.set("detection.paddleocr.det_db_thresh", 0.05)
-            config.set("detection.paddleocr.det_db_box_thresh", 0.1)
-            config.set("detection.paddleocr.det_db_unclip_ratio", 2.5)
-            config.set("preprocessing.enable", True)
-            config.set("postprocessing.min_confidence", 0.3)
-        
         # 保存临时文件
-        temp_dir = tempfile.gettempdir()
-        temp_paths = []
-        
         for file in files:
             if file and allowed_file(file.filename):
-                temp_filename = f"{uuid.uuid4()}_{secure_filename(file.filename)}"
-                temp_path = os.path.join(temp_dir, temp_filename)
-                file.save(temp_path)
+                temp_path = new_temp_path('.jpg')
+                created_files.append(temp_path)
+                file.save(str(temp_path))
                 
                 # 图像增强处理
                 if enhance:
-                    enhanced_image = enhance_image_for_ocr(temp_path, scale_factor)
+                    enhanced_image = enhance_image_for_ocr(str(temp_path), scale_factor)
                     if enhanced_image is not None:
-                        enhanced_path = os.path.join(temp_dir, f"enhanced_{temp_filename}")
-                        cv2.imwrite(enhanced_path, enhanced_image)
-                        temp_path = enhanced_path
+                        enhanced_path = new_temp_path('.jpg')
+                        if imwrite(enhanced_path, enhanced_image):
+                            created_files.append(enhanced_path)
+                            temp_path = enhanced_path
                 
                 temp_paths.append(temp_path)
         
@@ -415,52 +428,67 @@ def recognize_multi_angle():
         individual_results = []
         visualization_urls = []
         for idx, temp_path in enumerate(temp_paths):
-            result = recognizer.recognize(temp_path)
+            result = recognizer.recognize(
+                str(temp_path),
+                engine=engine,
+                min_confidence=confidence_threshold,
+                enable_region_filter=region_filter,
+                center_region_only=center_only,
+            )
             individual_results.append(result)
             
             # 生成可视化图片
             if visualize and result.get("success", False):
-                vis_filename = f"{uuid.uuid4()}_img{idx+1}_result.jpg"
-                vis_path = os.path.join(temp_dir, vis_filename)
-                recognizer.visualize(temp_path, result, vis_path)
-                visualization_urls.append(f"/api/visualization/{vis_filename}")
+                cleanup_old_files()
+                vis_path = new_temp_path('.jpg')
+                recognizer.visualize(str(temp_path), result, str(vis_path))
+                visualization_urls.append(f"/api/visualization/{vis_path.name}")
             
-        # 创建融合器并融合结果
-        fusion = MultiAngleFusion(config["multi_angle"])
+        # 创建融合器并融合结果(使用请求级配置,不修改全局配置)
+        fusion_config = dict(config["multi_angle"] or {})
+        fusion_config["fusion_method"] = fusion_method
+        fusion_config["return_alternatives"] = return_alternatives
+        fusion = MultiAngleFusion(fusion_config)
         fused_result = fusion.fuse_results(individual_results)
         
         # 添加可视化URLs到结果
         if visualization_urls:
             fused_result["visualization_urls"] = visualization_urls
-        
-        # 清理临时文件
-        for temp_path in temp_paths:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
                 
         return jsonify(fused_result)
         
+    except ValueError as e:
+        return jsonify({
+            "success": False,
+            "error": f"参数格式错误: {e}"
+        }), 400
     except Exception as e:
         logger.error(f"多角度融合识别失败: {e}")
         return jsonify({
             "success": False,
             "error": str(e)
         }), 500
+    finally:
+        for path in created_files:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
 
 
 @app.route('/api/visualization/<filename>', methods=['GET'])
 def get_visualization(filename):
     """获取可视化图片"""
-    temp_dir = tempfile.gettempdir()
-    file_path = os.path.join(temp_dir, filename)
+    file_path = resolve_temp_file(filename)
     
-    if not os.path.exists(file_path):
+    if file_path is None or not file_path.exists():
         return jsonify({
             "success": False,
             "error": "文件不存在"
         }), 404
         
-    return send_file(file_path, mimetype='image/jpeg')
+    return send_file(str(file_path), mimetype='image/jpeg')
 
 
 @app.route('/api/models', methods=['GET'])

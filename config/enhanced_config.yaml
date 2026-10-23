@@ -58,6 +58,10 @@ recognition:
     batch_size: 1
     allowlist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-×/. "
     paragraph: false
+  cloud_ocr:
+    enabled: false
+    provider: "aliyun"
+    use_as_fallback: false
 
 # 后处理配置 - 更宽松的过滤
 postprocessing:

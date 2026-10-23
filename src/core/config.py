@@ -9,6 +9,13 @@ from typing import Dict, Any, Optional
 from pathlib import Path
 from loguru import logger
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 
 class Config:
     """配置管理类"""

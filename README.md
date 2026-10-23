@@ -18,7 +18,7 @@
 
 ## ✨ 特性
 
-- 🎯 **高准确率** - 基于 PaddleOCR 和 EasyOCR 双引擎,识别准确率高
+- 🎯 **高准确率** - PaddleOCR 为主引擎,初始化失败时自动回退 EasyOCR
 - ☁️ **云OCR增强** - 智能切换阿里云OCR,准确率提升30%+ (新增)
 - 🚀 **高性能** - 支持 GPU 加速,批量处理效率高
 - 🔄 **多角度融合** - 支持多张图片融合识别,提升准确率
@@ -49,22 +49,30 @@ pip install aliyun-python-sdk-core aliyun-python-sdk-ocr-api
    - 访问: https://ram.console.aliyun.com/manage/ak
    - 点击"创建AccessKey"并保存密钥
 
-2. **配置密钥**
-   
+2. **启用云OCR并通过环境变量提供密钥**
+
    编辑 `config/default_config.yaml`:
    ```yaml
    recognition:
      cloud_ocr:
-       enabled: true  # 启用云OCR
-       aliyun:
-         access_key_id: "YOUR_KEY"  # 填写您的AccessKey
-         access_key_secret: "YOUR_SECRET"
+       enabled: true  # 默认关闭，需要时开启
+       provider: aliyun
    ```
 
-3. **测试配置**
+   密钥放在环境变量或项目根目录的 `.env` 中（`.env` 已被 git 忽略），不要写入配置文件:
    ```bash
-   python test_cloud_ocr.py
+   # Windows PowerShell
+   $env:ALIYUN_ACCESS_KEY_ID="your-key-id"
+   $env:ALIYUN_ACCESS_KEY_SECRET="your-key-secret"
+
+   # Linux / macOS
+   export ALIYUN_ACCESS_KEY_ID=your-key-id
+   export ALIYUN_ACCESS_KEY_SECRET=your-key-secret
    ```
+
+3. **验证配置**
+
+   启动任一服务后，日志中出现 `云OCR引擎初始化成功` 即表示凭据有效；若提示凭据不完整，系统会自动跳过云OCR，只使用本地引擎。
 
 **工作原理**: 系统会智能判断,当本地识别效果不佳时(数量<2个或置信度<0.7),自动切换到阿里云OCR,然后对比结果返回更优的。
 

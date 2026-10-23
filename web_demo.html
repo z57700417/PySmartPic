@@ -378,11 +378,12 @@
 
         <div class="content">
             <div class="info-box">
-                <p><strong>💡 使用提示:</strong></p>
+                <p><strong>💡 工厂调试模式 - 对接 factory_server.py</strong></p>
                 <p>• 上传 <strong>1张图片</strong> → 单图识别</p>
-                <p>• 上传 <strong>多张图片</strong> (同一轮毂不同角度) → 多角度融合识别，准确率更高</p>
+                <p>• 上传 <strong>多张图片</strong> → 多角度融合识别</p>
                 <p>• 建议勾选"启用图像增强"以提高小文字、模糊图片的识别率</p>
-                <p>• <strong>⭐ 放大倍数选择"智能自动判断"</strong>，系统会根据图片尺寸、清晰度、对比度自动计算最佳放大倍数</p>
+                <p>• <strong>⭐ 放大倍数选择"智能自动判断"</strong>，系统会自动计算最佳放大倍数</p>
+                <p>• <strong>服务地址: 自动探测</strong> (18080/18081/8080/8081...)</p>
             </div>
 
             <div class="upload-area" id="uploadArea" onclick="document.getElementById('fileInput').click()">
@@ -435,6 +436,8 @@
                         生成可视化结果图片
                     </label>
                 </div>
+
+                <div id="performanceHint" style="display:none; color:#e65100; background:#fff3e0; padding:10px 15px; border-radius:8px; margin-top:10px; font-size:14px;"></div>
             </div>
 
             <button class="btn" id="recognizeBtn" onclick="startRecognition()" disabled>
@@ -451,8 +454,32 @@
     </div>
 
     <script>
-        const API_BASE = 'http://localhost:5000';
+        let API_BASE = 'http://localhost:8080';  // 默认端口，会被动态覆盖
         let selectedFiles = [];
+
+        // 动态获取API地址 (探测常用端口)
+        async function initApiBase() {
+            // 探测常用端口 (包含工厂专用大端口)
+            const ports = [18080, 18081, 18082, 8080, 8081, 8082, 8001, 8002];
+            for (const port of ports) {
+                try {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 800);
+                    const resp = await fetch(`http://localhost:${port}/api/health`, {
+                        signal: controller.signal
+                    });
+                    clearTimeout(timeoutId);
+                    if (resp.ok) {
+                        API_BASE = `http://localhost:${port}`;
+                        console.log('探测到可用端口:', API_BASE);
+                        return;
+                    }
+                } catch (e) {
+                    // 继续尝试下一个端口
+                }
+            }
+            console.log('使用默认API地址:', API_BASE);
+        }
 
         // 检查 API 状态
         async function checkApiStatus() {
@@ -461,20 +488,23 @@
                 const data = await response.json();
                 const statusEl = document.getElementById('apiStatus');
                 if (data.status === 'healthy') {
-                    statusEl.textContent = '✅ API 在线';
+                    statusEl.textContent = `✅ 工厂识别服务在线 (${API_BASE})`;
                     statusEl.className = 'api-status online';
                 } else {
                     throw new Error('API 不健康');
                 }
             } catch (error) {
                 const statusEl = document.getElementById('apiStatus');
-                statusEl.textContent = '❌ API 离线';
+                statusEl.textContent = '❌ 工厂识别服务离线';
                 statusEl.className = 'api-status offline';
             }
         }
 
-        checkApiStatus();
-        setInterval(checkApiStatus, 30000);
+        // 初始化后检查状态
+        initApiBase().then(() => {
+            checkApiStatus();
+            setInterval(checkApiStatus, 30000);
+        });
 
         // 处理文件选择
         function handleFiles(files) {
@@ -526,15 +556,34 @@
             const isSingleImage = selectedFiles.length === 1;
             const isMultiAngle = selectedFiles.length > 1;
 
-            if (isSingleImage) {
-                loadingText.textContent = '正在识别单张图片...';
-                await recognizeSingle();
-            } else if (isMultiAngle) {
-                loadingText.textContent = `正在进行多角度融合识别 (${selectedFiles.length}张图片)...`;
-                await recognizeMultiAngle();
+            try {
+                if (isSingleImage) {
+                    loadingText.textContent = '正在识别单张图片...';
+                    await recognizeSingle();
+                } else if (isMultiAngle) {
+                    loadingText.textContent = `正在进行多角度融合识别 (${selectedFiles.length}张图片)...`;
+                    await recognizeMultiAngle();
+                }
+            } finally {
+                loading.classList.remove('show');
             }
+        }
 
-            loading.classList.remove('show');
+        // 请求超时时间(ms)
+        const REQUEST_TIMEOUT = 60000;
+
+        // 根据当前选项给出性能提示
+        function showPerformanceHint() {
+            const engine = document.getElementById('engine').value;
+            const scale = parseFloat(document.getElementById('scaleFactor').value) || 1;
+            const hintEl = document.getElementById('performanceHint');
+            if (!hintEl) return;
+            if (engine === 'easyocr' && scale >= 3) {
+                hintEl.textContent = '提示：EasyOCR 在 CPU 上处理高倍放大图片较慢，建议改用 PaddleOCR 或降低放大倍数。';
+                hintEl.style.display = 'block';
+            } else {
+                hintEl.style.display = 'none';
+            }
         }
 
         // 单图识别
@@ -547,16 +596,25 @@
             formData.append('enhance', document.getElementById('enhance').checked);
             formData.append('scale_factor', document.getElementById('scaleFactor').value);
 
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+
             try {
                 const response = await fetch(`${API_BASE}/api/recognize`, {
                     method: 'POST',
-                    body: formData
+                    body: formData,
+                    signal: controller.signal
                 });
-
+                clearTimeout(timeoutId);
                 const data = await response.json();
                 displayResult(data, 'single');
             } catch (error) {
-                displayError(error.message);
+                clearTimeout(timeoutId);
+                if (error.name === 'AbortError') {
+                    displayError('识别请求超时（60秒）。EasyOCR + 高倍放大可能过慢，请改用 PaddleOCR 或降低放大倍数。');
+                } else {
+                    displayError(error.message);
+                }
             }
         }
 
@@ -574,16 +632,25 @@
             formData.append('confidence_threshold', document.getElementById('confidence').value);
             formData.append('visualize', document.getElementById('visualize').checked);
 
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT * selectedFiles.length);
+
             try {
                 const response = await fetch(`${API_BASE}/api/recognize/multi-angle`, {
                     method: 'POST',
-                    body: formData
+                    body: formData,
+                    signal: controller.signal
                 });
-
+                clearTimeout(timeoutId);
                 const data = await response.json();
                 displayResult(data, 'multi');
             } catch (error) {
-                displayError(error.message);
+                clearTimeout(timeoutId);
+                if (error.name === 'AbortError') {
+                    displayError('识别请求超时。图片过多或放大倍数过高，请减少图片数量、改用 PaddleOCR 或降低放大倍数。');
+                } else {
+                    displayError(error.message);
+                }
             }
         }
 
@@ -704,10 +771,10 @@
                 <p style="color: #f44336; padding: 15px;">${message}</p>
                 <div style="background: #fff3cd; padding: 15px; border-radius: 8px; margin-top: 15px;">
                     <p style="color: #856404; margin: 5px 0;"><strong>💡 建议:</strong></p>
-                    <p style="color: #856404; margin: 5px 0;">• 确保 API 服务已启动 (运行 python api.py)</p>
+                    <p style="color: #856404; margin: 5px 0;">• 确保工厂识别服务已启动: <code>python factory_server.py</code></p>
+                    <p style="color: #856404; margin: 5px 0;">• 服务会自动探测可用端口 (8080/8081/8082...)</p>
                     <p style="color: #856404; margin: 5px 0;">• 勾选"启用图像增强"选项</p>
                     <p style="color: #856404; margin: 5px 0;">• 尝试上传更清晰的图片</p>
-                    <p style="color: #856404; margin: 5px 0;">• 如果是模糊图片,可以选择4倍放大</p>
                 </div>
             `;
             container.classList.add('show');
@@ -750,6 +817,11 @@
                 closeImageModal();
             }
         });
+
+        // 监听引擎/放大倍数变化,显示性能提示
+        document.getElementById('engine').addEventListener('change', showPerformanceHint);
+        document.getElementById('scaleFactor').addEventListener('change', showPerformanceHint);
+        showPerformanceHint();
     </script>
 </body>
 </html>
