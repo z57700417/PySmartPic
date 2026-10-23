@@ -121,6 +121,13 @@ multi_angle:
   alignment_method: "hybrid"  # position, content, semantic, hybrid
   return_alternatives: true
   alternative_threshold: 0.85
+  # 空间聚类与字符级投票参数
+  spatial_threshold: 0.15    # 归一化中心距离阈值,小于该值视为同一物理文字行
+  enable_char_vote: true      # 是否启用字符级投票修正 OCR 单字符错误
+  enable_outlier_filter: true # 是否过滤低置信度/异常长度结果
+  min_line_confidence: 0.3    # 参与融合的最小行置信度
+  min_line_length: 1
+  max_line_length: 30
 
 # 系统配置
 system:

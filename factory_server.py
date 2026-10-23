@@ -445,6 +445,114 @@ async def recognize_batch(
                 pass
 
 
+@app.post("/api/recognize/multi-angle")
+async def recognize_multi_angle(
+    images: List[UploadFile] = File(...),
+    enhance: bool = Form(False),
+    scale_factor: float = Form(1.0),
+    confidence_threshold: float = Form(0.3),
+    engine: str = Form("auto"),
+    fusion_method: str = Form("voting"),
+    return_alternatives: bool = Form(False),
+    visualize: bool = Form(False),
+):
+    """
+    多角度融合识别
+
+    参数:
+        images: 多个图片文件(至少2张)
+        enhance: 是否启用图像增强
+        scale_factor: 放大倍数
+        confidence_threshold: 置信度阈值
+        engine: 识别引擎
+        fusion_method: 融合方法(voting/weighted/smart/merge)
+        return_alternatives: 是否返回备选结果
+        visualize: 是否生成可视化图片
+    """
+    start_time = time.time()
+
+    engine = engine.strip().lower()
+    if engine not in VALID_ENGINES:
+        raise HTTPException(400, f"不支持的识别引擎: {engine}")
+
+    if len(images) < 2:
+        raise HTTPException(400, "多角度融合至少需要2张图片")
+
+    recognizer = get_recognizer()
+    config = get_config()
+    temp_paths = []
+    created_files = []
+    visualization_urls = []
+    individual_results = []
+
+    try:
+        # 保存并增强
+        for img_file in images:
+            content = await img_file.read()
+            temp_path = new_temp_path(".jpg")
+            temp_path.write_bytes(content)
+            created_files.append(temp_path)
+
+            if enhance and scale_factor > 1.0:
+                img = imread(temp_path)
+                if img is not None:
+                    img = enhance_image_for_factory(img, scale_factor)
+                    enhanced_path = new_temp_path(".jpg")
+                    if imwrite(enhanced_path, img):
+                        try:
+                            temp_path.unlink()
+                        except OSError:
+                            pass
+                        temp_path = enhanced_path
+                        created_files.append(temp_path)
+
+            temp_paths.append(temp_path)
+
+        # 逐张识别
+        for temp_path in temp_paths:
+            result = recognizer.recognize(
+                str(temp_path),
+                engine=engine,
+                min_confidence=confidence_threshold,
+            )
+            individual_results.append(result)
+
+            if visualize and result.get("success", False):
+                cleanup_old_files()
+                vis_path = new_temp_path(".jpg")
+                recognizer.visualize(str(temp_path), result, str(vis_path))
+                visualization_urls.append(f"/api/visualization/{vis_path.name}")
+
+        # 融合结果(使用请求级配置,不修改全局配置)
+        fusion_config = dict(config["multi_angle"] or {})
+        fusion_config["fusion_method"] = fusion_method
+        fusion_config["return_alternatives"] = return_alternatives
+        fusion = MultiAngleFusion(fusion_config)
+        fused_result = fusion.fuse_results(individual_results)
+
+        if visualization_urls:
+            fused_result["visualization_urls"] = visualization_urls
+
+        fused_result["total_processing_time"] = round(time.time() - start_time, 3)
+        return JSONResponse(content=fused_result)
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"多角度融合识别失败: {e}")
+        return JSONResponse(
+            status_code=500,
+            content={"success": False, "error": str(e)},
+        )
+    finally:
+        for tp in created_files:
+            try:
+                if tp.exists():
+                    tp.unlink()
+            except Exception:
+                pass
+
+
 @app.post("/api/recognize/path")
 async def recognize_from_path(
     image_path: str = Form(...),

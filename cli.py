@@ -82,12 +82,12 @@ def recognize(image_path, config, engine, output, visualize, confidence, format,
             console.print(f"[green]可视化结果已保存到:[/green] {vis_path}")
             
         if result.get("success", False):
-            console.print(f"[green]✓ 识别完成! 耗时: {result.get('processing_time', 0):.2f}秒[/green]")
+            console.print(f"[green][OK] 识别完成! 耗时: {result.get('processing_time', 0):.2f}秒[/green]")
         else:
-            console.print(f"[red]✗ 识别失败: {result.get('error', '未知错误')}[/red]")
-            
+            console.print(f"[red][ERR] 识别失败: {result.get('error', '未知错误')}[/red]")
+
     except Exception as e:
-        console.print(f"[red]✗ 错误: {e}[/red]")
+        console.print(f"[red][ERR] 错误: {e}[/red]")
         if verbose:
             raise
 
@@ -145,10 +145,10 @@ def batch(image_dir, config, engine, output, pattern, parallel, gpu):
             # 显示汇总表格
             show_batch_summary(results)
             
-        console.print(f"[green]✓ 批量识别完成![/green]")
-        
+        console.print(f"[green][OK] 批量识别完成![/green]")
+
     except Exception as e:
-        console.print(f"[red]✗ 错误: {e}[/red]")
+        console.print(f"[red][ERR] 错误: {e}[/red]")
         raise
 
 
@@ -203,12 +203,12 @@ def multi_angle(images, config, fusion_method, output, show_alternatives, gpu):
             output_fusion_result(fused_result)
             
         if fused_result.get("success", False):
-            console.print(f"[green]✓ 融合识别完成![/green]")
+            console.print(f"[green][OK] 融合识别完成![/green]")
         else:
-            console.print(f"[red]✗ 融合失败: {fused_result.get('error', '未知错误')}[/red]")
-            
+            console.print(f"[red][ERR] 融合失败: {fused_result.get('error', '未知错误')}[/red]")
+
     except Exception as e:
-        console.print(f"[red]✗ 错误: {e}[/red]")
+        console.print(f"[red][ERR] 错误: {e}[/red]")
         raise
 
 

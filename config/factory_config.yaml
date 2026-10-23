@@ -79,6 +79,12 @@ multi_angle:
   alignment_method: "hybrid"
   return_alternatives: false  # 关闭以提升速度
   alternative_threshold: 0.85
+  spatial_threshold: 0.15
+  enable_char_vote: true
+  enable_outlier_filter: true
+  min_line_confidence: 0.3
+  min_line_length: 1
+  max_line_length: 30
 
 # 系统配置 - 工厂环境优化
 system:
